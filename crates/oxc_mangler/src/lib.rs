@@ -9,13 +9,13 @@ pub use base54::base54;
 use oxc_allocator::{Allocator, ArenaHashMap, ArenaVec, BitSet};
 use oxc_ast::{
     AstKind,
-    ast::{Declaration, ImportDeclarationSpecifier, Program, Statement},
+    ast::{Declaration, ImportDeclarationSpecifier, ModuleExportName, Program, Statement},
 };
 use oxc_data_structures::inline_string::InlineString;
 use oxc_ecmascript::BoundNames;
 use oxc_semantic::{AstNodes, ScopeId, Scoping, Semantic, SemanticBuilder, Stats, SymbolId};
 use oxc_span::SourceType;
-use oxc_str::{ArenaIdentHashSet, CompactStr, Ident, static_ident};
+use oxc_str::{ArenaIdentHashSet, CompactStr, Ident, Str, static_ident};
 
 pub(crate) mod base54;
 mod keep_names;
@@ -218,12 +218,12 @@ pub struct ManglerReturn {
 /// the symbols has a common alive scope and the color of the node is the slot.
 /// This mangler uses a greedy algorithm to assign symbols to slots to achieve that.
 /// In other words, it assigns symbols to the first slot that does not live in the liveness of the symbol.
-/// Top-level symbols go last, so that functions can start from the first slots.
-/// For the example above, each symbol is assigned to the following slots:
-/// - slot 0: `top_level_a`, `foo_a`, `bar_a`
-/// - slot 1: `top_level_b`
-/// - slot 2: `foo`
-/// - slot 3: `bar`
+/// Top-level symbols go last and choose a name instead of a slot, so that functions can start from
+/// the first names. For the example above, the symbols get the following names:
+/// - name 0: `top_level_a`, `foo_a`, `bar_a`
+/// - name 1: `top_level_b`
+/// - name 2: `foo`
+/// - name 3: `bar`
 pub struct Mangler<'t> {
     options: MangleOptions,
     /// Statistics from a prior semantic build of the same program, used to
@@ -371,8 +371,12 @@ impl<'t> Mangler<'t> {
     /// share one name — their live ranges never overlap. So the problem splits cleanly:
     ///   1. *Which bindings may share a name?* → assign slots (graph-colour the scope tree by
     ///      liveness: a slot is reusable in any scope where it isn't live).
-    ///   2. *Which name does each slot get?*  → tally + generate + apply (frequency-ranked
+    ///   2. *Which name does each slot get?*  → tally + generate + assign (frequency-ranked
     ///      base54 names, clustered by length).
+    ///
+    /// Top-level bindings have no slots. They choose from the names once the slots have theirs, so
+    /// that imports and exports can ask for the one other modules know them by (`import { A }`
+    /// instead of `import { A as e }`).
     ///
     /// # Worked example
     ///
@@ -412,19 +416,30 @@ impl<'t> Mangler<'t> {
         // ── Phase 2: assign slots — give bindings that can share a name the same slot. ──
         let slots = SlotAssignment::compute(allocator, scoping, ast_nodes, &constraints);
         // ── Phase 3: tally references per slot. ──
-        let ranking = SlotRanking::tally(allocator, scoping, &slots);
+        let mut ranking = SlotRanking::tally(allocator, scoping, &slots);
         // ── Phase 4: generate that many short, collision-free names. ──
         let names = NameTable::generate(allocator, scoping, &constraints, &ranking, &slots, |n| {
             let index = if self.options.debug {
                 n
             } else {
-                base54::binding_index(n, ranking.frequencies.len())
+                base54::binding_index(n, ranking.frequencies.len() + slots.top_level_bindings.len())
             };
             generate_name(index)
         });
-        // ── Phase 5: give each slot its name and rewrite every reference. ──
-        let match_imports = constraints.has_short_imports && !self.options.debug;
-        names.apply(allocator, scoping, ranking, match_imports.then_some(ast_nodes));
+        // ── Phase 5: name the slots, then the top level, and rewrite every reference. ──
+        names.assign(&mut ranking);
+        let top_level_names =
+            names.assign_top_level(allocator, scoping, ast_nodes, &slots, &ranking);
+        for (slot, name) in ranking.frequencies.iter().zip(&names.names) {
+            // A slot can be shared by several symbols (cross-scope reuse); rename them all.
+            scoping.set_symbol_names(
+                &ranking.symbol_ids[slot.symbols.clone()],
+                Ident::from(name.as_str()),
+            );
+        }
+        for (symbol_id, name) in &top_level_names {
+            scoping.set_symbol_name(*symbol_id, Ident::from(name.as_str()));
+        }
         // ── Phase 6: name labels by nesting depth. ──
         labels::mangle_labels(allocator, scoping, generate_name);
 
@@ -498,17 +513,6 @@ struct SlotFrequency {
     pub symbols: Range<usize>,
 }
 
-impl SlotFrequency {
-    fn can_swap_for_import(&self, other: &Self, name_len: usize) -> bool {
-        const MAX_SHARED_OCCURRENCES: usize = 24;
-        if self.symbols.len() == 1 && other.symbols.len() == 1 {
-            return true;
-        }
-        let occurrences = |slot: &Self| slot.frequency + slot.symbols.len();
-        name_len == 1 && occurrences(self).max(occurrences(other)) <= MAX_SHARED_OCCURRENCES
-    }
-}
-
 // ─────────────────────────── Pipeline stages ───────────────────────────
 //
 // Mangling runs as five stages, each a typed value feeding the next:
@@ -526,7 +530,9 @@ struct Constraints<'a> {
     /// Names of top-level exports — kept when `top_level` so importers still resolve.
     exported_names: ArenaIdentHashSet<'a>,
     exported_symbols: Option<BitSet<'a>>,
-    has_short_imports: bool,
+    /// The bindings in `import { name as binding }` and `export { binding as name }`, in source
+    /// order. A binding is in there once for each of its names.
+    external_names: ArenaVec<'a, (SymbolId, Str<'a>)>,
     /// Names preserved by the `keep_names` option (function / class names).
     keep_name_names: ArenaIdentHashSet<'a>,
     keep_name_symbols: Option<BitSet<'a>>,
@@ -541,6 +547,9 @@ struct SlotAssignment<'a> {
     /// other symbols.
     slots: ArenaVec<'a, Slot>,
     total_slots: usize,
+    /// The top-level bindings that will be renamed. They have no slots, see
+    /// [`NameTable::assign_top_level`].
+    top_level_bindings: ArenaVec<'a, SymbolId>,
     /// Names of bindings in direct-`eval` scopes — they keep their names, nothing may shadow them.
     eval_reserved_names: ArenaIdentHashSet<'a>,
 }
@@ -554,6 +563,8 @@ struct SlotRanking<'a> {
 /// Phase 4 output — the short names to hand out, shortest first.
 struct NameTable<'a, const CAPACITY: usize> {
     names: ArenaVec<'a, InlineString<CAPACITY, u8>>,
+    /// The [`Constraints::external_names`] that the bindings could have.
+    external_names: ArenaVec<'a, (SymbolId, InlineString<CAPACITY, u8>)>,
 }
 
 impl<'a> Constraints<'a> {
@@ -567,12 +578,16 @@ impl<'a> Constraints<'a> {
         name_capacity: usize,
     ) -> Self {
         let top_level = options.top_level(program.source_type);
-        let (exported_names, exported_symbols, has_short_imports) =
+        let (exported_names, exported_symbols, mut external_names) =
             if top_level && program.source_type.is_module() {
-                collect_module_constraints(program, allocator, scoping.symbols_len())
+                collect_module_constraints(program, allocator, scoping)
             } else {
-                (ArenaIdentHashSet::new_in(allocator), None, false)
+                (ArenaIdentHashSet::new_in(allocator), None, ArenaVec::new_in(&allocator))
             };
+        if options.debug {
+            // Debug names show the slot numbers, so every binding stays in its slot.
+            external_names.clear();
+        }
         let (keep_name_names, keep_name_symbols) = collect_keep_name_symbols(
             options.keep_names,
             allocator,
@@ -593,7 +608,7 @@ impl<'a> Constraints<'a> {
             reserved,
             exported_names,
             exported_symbols,
-            has_short_imports,
+            external_names,
             keep_name_names,
             keep_name_symbols,
             is_commonjs: program.source_type.is_commonjs(),
@@ -744,7 +759,7 @@ impl<'a> SlotAssignment<'a> {
     /// descendant scopes can tell what's free. Invariant on the result: two symbols sharing a slot
     /// never have overlapping live ranges, so giving them one name is always safe.
     ///
-    /// The top level is left for last, see [`Self::assign_top_level`].
+    /// The top level is left for last, see [`NameTable::assign_top_level`].
     fn compute(
         allocator: &'a Allocator,
         scoping: &'a Scoping,
@@ -907,86 +922,7 @@ impl<'a> SlotAssignment<'a> {
             }
         }
 
-        let mut assignment = Self { slots, total_slots: slot_liveness.len(), eval_reserved_names };
-        assignment.assign_top_level(&liveness, top_level_bindings);
-        assignment
-    }
-
-    /// Give each top-level binding the first slot that is free in every function using it. All
-    /// other bindings must have their slots already.
-    fn assign_top_level(
-        &mut self,
-        liveness: &SlotLiveness<'a, '_>,
-        mut bindings: ArenaVec<'a, SymbolId>,
-    ) {
-        // Later than any turn, so the slot is never free again.
-        const TAKEN: u32 = u32::MAX;
-
-        // The most referenced bindings choose first. The first slots are shared with the most
-        // other bindings, so they are the most likely to get short names.
-        bindings.sort_unstable_by_key(|&symbol_id| {
-            let references = liveness.scoping.get_resolved_reference_ids(symbol_id).len();
-            (std::cmp::Reverse(references), symbol_id)
-        });
-
-        // The names longer than one letter go to the others in declaration order. Names are handed
-        // out in slot order, so bindings declared next to each other then get similar ones (`ee`,
-        // `te`, `ne`), which compress better.
-        if let Some(others) = bindings.get_mut(base54::FIRST_BASE..) {
-            others.sort_unstable();
-        }
-
-        // The bindings take turns, counting from 1. Each one writes its turn on the slots it has to
-        // avoid. A slot with an earlier turn on it is free again, so nothing needs clearing in
-        // between. For `use(p, (x, y) => x + y + p, (x) => x + q)`:
-        //
-        //     start                             [0, 0]
-        //     turn 1: `p` avoids `x` and `y`    [1, 1]      none is free, `p` gets a new slot later
-        //     turn 2: `q` avoids `x`            [2, 1]      slot 1 is free
-        //             `q` takes slot 1          [2, TAKEN]
-        let mut unavailable_slots =
-            ArenaVec::from_iter_in(iter::repeat_n(0, self.total_slots), &liveness.allocator);
-
-        #[expect(clippy::cast_possible_truncation, reason = "at most one slot per SymbolId")]
-        let first_new_slot = self.total_slots as Slot;
-
-        // Every slot before this one is `TAKEN`. Searching from here keeps files with thousands of
-        // top-level bindings fast.
-        let mut first_free = 0;
-        let mut live = None;
-        for (&symbol_id, current_turn) in bindings.iter().zip(1..) {
-            let Some(slot) = (first_free..first_new_slot)
-                .find(|&slot| unavailable_slots[slot as usize] != TAKEN)
-            else {
-                // Nothing is left to share, so the remaining bindings all need a new slot.
-                break;
-            };
-            first_free = slot;
-
-            liveness.for_each_shadowing_slot(symbol_id, &mut live, &self.slots, |slot| {
-                let mark = &mut unavailable_slots[slot as usize];
-                debug_assert!(
-                    *mark == TAKEN || *mark <= current_turn,
-                    "Invariant violated: turns only go up"
-                );
-                *mark = if *mark == TAKEN { TAKEN } else { current_turn };
-            });
-
-            let free_slot = (first_free..first_new_slot)
-                .find(|&slot| unavailable_slots[slot as usize] < current_turn);
-            if let Some(slot) = free_slot {
-                unavailable_slots[slot as usize] = TAKEN;
-                self.slots[symbol_id.index()] = slot;
-            }
-        }
-
-        // Add a slot for each binding that found none, in declaration order as well.
-        bindings.retain(|symbol_id| self.slots[symbol_id.index()] == SLOT_UNASSIGNED);
-        bindings.sort_unstable();
-        for (slot, &symbol_id) in (first_new_slot..).zip(&bindings) {
-            self.slots[symbol_id.index()] = slot;
-        }
-        self.total_slots += bindings.len();
+        Self { slots, total_slots: slot_liveness.len(), top_level_bindings, eval_reserved_names }
     }
 
     fn prefer_locals_for_early_slots(
@@ -1078,7 +1014,7 @@ impl<'a, const CAPACITY: usize> NameTable<'a, CAPACITY> {
                 || contains(&slots.eval_reserved_names)
         };
 
-        let count = ranking.frequencies.len();
+        let count = ranking.frequencies.len() + slots.top_level_bindings.len();
         let mut names = ArenaVec::with_capacity_in(count, &allocator);
         let mut candidate = 0;
         for _ in 0..count {
@@ -1091,121 +1027,209 @@ impl<'a, const CAPACITY: usize> NameTable<'a, CAPACITY> {
             };
             names.push(name);
         }
-        Self { names }
+
+        // Leave out names that a binding cannot have, like the one in `export { a as 'b-c' }`.
+        // `eval` is not allowed in modules, and `NaN` would shadow the number: codegen prints
+        // `0 / 0` as `NaN`, which is not a reference that `is_reserved` can see.
+        let external_names = constraints.external_names.iter().filter(|&&(symbol_id, name)| {
+            slots.top_level_bindings.binary_search(&symbol_id).is_ok()
+                && name.len() <= CAPACITY
+                && !matches!(name.as_str(), "eval" | "NaN")
+                && oxc_syntax::identifier::is_identifier_name_patched(name.as_str())
+                && !is_reserved(Ident::from(name.as_str()))
+        });
+        let external_names =
+            external_names.map(|&(symbol_id, name)| (symbol_id, InlineString::from_str(&name)));
+        Self { names, external_names: ArenaVec::from_iter_in(external_names, &allocator) }
     }
 
-    /// Phase 5: give each slot its name and rewrite every reference to it.
+    /// Phase 5: sort the slots in `ranking` so that each one gets the name at the same index.
     ///
     /// Names are bucketed by length and, within a bucket, handed out in slot order (usually
     /// declaration order). Symbols declared near each other thus get near-identical names,
     /// which gzip compresses better — the trick is from Closure Compiler's `RenameVars`:
     /// <https://github.com/google/closure-compiler/blob/c383a3a1d2fce33b6c778ef76b5a626e07abca41/src/com/google/javascript/jscomp/RenameVars.java#L475-L483>
-    fn apply(
-        mut self,
-        allocator: &'a Allocator,
-        scoping: &mut Scoping,
-        mut ranking: SlotRanking,
-        import_nodes: Option<&AstNodes>,
-    ) {
-        let Some(first) = self.names.first() else { return };
-        let multiple_lengths = first.len() != self.names.last().unwrap().len();
-        let mut remaining = ranking.frequencies.as_mut_slice();
-        if multiple_lengths {
-            remaining.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.frequency));
+    fn assign(&self, ranking: &mut SlotRanking) {
+        let names = &self.names[..ranking.frequencies.len()];
+        let Some(first) = names.first() else { return };
+        if first.len() == names.last().unwrap().len() {
+            return;
         }
-        for names in self.names.chunk_by_mut(|left, right| left.len() == right.len()) {
+        let mut remaining = ranking.frequencies.as_mut_slice();
+        remaining.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.frequency));
+        for names in names.chunk_by(|left, right| left.len() == right.len()) {
             // Take the N hottest remaining slots to receive the N names of this length...
             let (slots, rest) = remaining.split_at_mut(names.len());
             remaining = rest;
             // ...but hand the names out in slot order, so neighbours get similar names.
-            if multiple_lengths {
-                slots.sort_unstable_by_key(|slot| slot.slot);
-            }
-
-            if let Some(nodes) = import_nodes
-                && names[0].len() <= 2
-            {
-                Self::prefer_import_names(
-                    allocator,
-                    scoping,
-                    nodes,
-                    slots,
-                    &ranking.symbol_ids,
-                    names,
-                );
-            }
-
-            for (slot, name) in slots.iter().zip(names.iter()) {
-                // A slot can be shared by several symbols (cross-scope reuse); rename them all.
-                scoping.set_symbol_names(
-                    &ranking.symbol_ids[slot.symbols.clone()],
-                    Ident::from(name.as_str()),
-                );
-            }
+            slots.sort_unstable_by_key(|slot| slot.slot);
         }
     }
 
-    fn prefer_import_names(
-        allocator: &Allocator,
+    /// Phase 5, top level: choose a name for each binding.
+    ///
+    /// Bindings get the first name that is free in every function using them. They choose names and
+    /// not slots, so that imports and exports can ask for the one other modules know them by.
+    fn assign_top_level(
+        &self,
+        allocator: &'a Allocator,
         scoping: &Scoping,
-        nodes: &AstNodes,
-        slots: &[SlotFrequency],
-        symbol_ids: &[SymbolId],
-        names: &mut [InlineString<CAPACITY, u8>],
-    ) {
-        let key = |name: &str| [name.as_bytes()[0], name.as_bytes().get(1).copied().unwrap_or(0)];
-        let mut available = None;
-        for (index, slot) in slots.iter().enumerate() {
-            let Some(&symbol) = symbol_ids[slot.symbols.clone()]
-                .iter()
-                .find(|&&id| scoping.symbol_flags(id).is_import())
-            else {
-                continue;
-            };
-            let AstKind::ImportSpecifier(specifier) =
-                nodes.kind(scoping.symbol_declaration(symbol))
-            else {
-                continue;
-            };
-            let imported = specifier.imported.name().as_str();
-            if imported.len() != names[index].len_usize() {
-                continue;
-            }
-            let positions = available.get_or_insert_with(|| {
-                ArenaHashMap::<[u8; 2], usize>::from_iter_in(
-                    names.iter().map(|name| key(name.as_str())).zip(0..),
-                    allocator,
-                )
-            });
-            let Some(&target) = positions.get(&key(imported)) else { continue };
-            if !slot.can_swap_for_import(&slots[target], imported.len()) {
-                continue;
-            }
-            positions.remove(&key(imported));
-            if target != index {
-                positions.insert(key(names[index].as_str()), target);
-                names.swap(index, target);
-            }
+        ast_nodes: &AstNodes,
+        slots: &SlotAssignment,
+        ranking: &SlotRanking,
+    ) -> ArenaVec<'a, (SymbolId, InlineString<CAPACITY, u8>)> {
+        // Later than any turn, so the name is never free again.
+        const TAKEN: u32 = u32::MAX;
+
+        let mut top_level_names =
+            ArenaVec::with_capacity_in(slots.top_level_bindings.len(), &allocator);
+        if slots.top_level_bindings.is_empty() {
+            return top_level_names;
         }
+
+        // The most referenced bindings choose first, because the first names are the shortest.
+        let references = |symbol_id| scoping.get_resolved_reference_ids(symbol_id).len();
+        let mut bindings =
+            ArenaVec::from_iter_in(slots.top_level_bindings.iter().copied(), &allocator);
+        bindings.sort_unstable_by_key(|&symbol_id| {
+            (std::cmp::Reverse(references(symbol_id)), symbol_id)
+        });
+
+        // The names longer than one letter go to the others in declaration order. Bindings declared
+        // next to each other then get similar ones (`ee`, `te`, `ne`), which compress better.
+        let mut min_busy_references = 0;
+        if let Some((busy, others)) = bindings.split_at_mut_checked(base54::FIRST_BASE) {
+            min_busy_references = references(busy[base54::FIRST_BASE - 1]);
+            others.sort_unstable();
+        }
+
+        // The bindings take turns, counting from 1. Each one writes its turn on the names it has to
+        // avoid. A name with an earlier turn on it is free again, so nothing needs clearing in
+        // between. For `use(p, (x, y) => x + y + p, (x) => x + q)`, where `x` is `e` and `y` is `t`:
+        //
+        //                                        e  t
+        //     start                             [0, 0]
+        //     turn 1: `p` avoids `e` and `t`    [1, 1]      none is free, `p` gets a new name
+        //     turn 2: `q` avoids `e`            [2, 1]      `t` is free
+        //             `q` takes `t`             [2, TAKEN]
+        let mut unavailable_names =
+            ArenaVec::from_iter_in(iter::repeat_n(0, self.names.len()), &allocator);
+        let mut current_turn = 0;
+
+        let mut name_by_slot =
+            ArenaVec::from_iter_in(iter::repeat_n(0, slots.total_slots), &allocator);
+        for (index, slot) in ranking.frequencies.iter().enumerate() {
+            name_by_slot[slot.slot as usize] = index;
+        }
+        let has_redeclarations = scoping.redeclared_symbols().next().is_some();
+        let liveness = SlotLiveness { allocator, scoping, ast_nodes, has_redeclarations };
+        let mut live = None;
+        let mut take_turn = |symbol_id, unavailable_names: &mut [u32]| {
+            current_turn += 1;
+            liveness.for_each_shadowing_slot(symbol_id, &mut live, &slots.slots, |slot| {
+                let mark = &mut unavailable_names[name_by_slot[slot as usize]];
+                *mark = if *mark == TAKEN { TAKEN } else { current_turn };
+            });
+            current_turn
+        };
+
+        // 1. Imports and exports take their external name, so that `import { A as e }` prints as
+        // `import { A }`. Every `continue` leaves the binding for step 2.
+        let mut matched = BitSet::new_in(scoping.symbols_len(), allocator);
+        let mut name_indices = ArenaHashMap::<&str, usize>::new_in(allocator);
+        if !self.external_names.is_empty() {
+            name_indices.extend(self.names.iter().map(InlineString::as_str).zip(0..));
+        }
+        for (symbol_id, name) in &self.external_names {
+            let symbol_id = *symbol_id;
+            if matched.has_bit(symbol_id.index()) {
+                continue;
+            }
+
+            // ` as e` goes away, but the name may be longer than `e` at every reference.
+            let references = references(symbol_id);
+            let is_busy = references >= min_busy_references;
+            let alias = if is_busy { self.names.first() } else { self.names.last() };
+            let alias_len = alias.unwrap().len_usize();
+            if name.len_usize() * references >= " as ".len() + alias_len * (1 + references) {
+                continue;
+            }
+
+            let index = *name_indices.entry(name.as_str()).or_insert_with(|| {
+                unavailable_names.push(0);
+                unavailable_names.len() - 1
+            });
+            if unavailable_names[index] == TAKEN {
+                continue;
+            }
+            let turn = take_turn(symbol_id, &mut unavailable_names);
+            if unavailable_names[index] == turn {
+                continue;
+            }
+
+            unavailable_names[index] = TAKEN;
+            matched.set_bit(symbol_id.index());
+            top_level_names.push((symbol_id, *name));
+        }
+
+        // 2. The others take the first name that is free. No function uses the names from
+        // `first_unused` on.
+        let mut first_unused = ranking.frequencies.len();
+        let shared = 0..first_unused;
+        let mut first_free = shared.start;
+        for &symbol_id in &bindings {
+            if matched.has_bit(symbol_id.index()) {
+                continue;
+            }
+
+            // Every name before this one is `TAKEN`. Searching from here keeps files with thousands
+            // of top-level bindings fast.
+            while first_free < shared.end && unavailable_names[first_free] == TAKEN {
+                first_free += 1;
+            }
+            let free_name = if first_free < shared.end {
+                let turn = take_turn(symbol_id, &mut unavailable_names);
+                (first_free..shared.end).find(|&index| unavailable_names[index] < turn)
+            } else {
+                None
+            };
+            let index = free_name.unwrap_or_else(|| {
+                while unavailable_names[first_unused] == TAKEN {
+                    first_unused += 1;
+                }
+                first_unused
+            });
+            unavailable_names[index] = TAKEN;
+            top_level_names.push((symbol_id, self.names[index]));
+        }
+        top_level_names
     }
 }
 
 fn collect_module_constraints<'a>(
     program: &Program<'a>,
     allocator: &'a Allocator,
-    symbols_len: usize,
-) -> (ArenaIdentHashSet<'a>, Option<BitSet<'a>>, bool) {
-    let mut exported_symbols = BitSet::new_in(symbols_len, allocator);
+    scoping: &Scoping,
+) -> (ArenaIdentHashSet<'a>, Option<BitSet<'a>>, ArenaVec<'a, (SymbolId, Str<'a>)>) {
+    let mut exported_symbols = BitSet::new_in(scoping.symbols_len(), allocator);
     let mut exported_names = ArenaIdentHashSet::new_in(allocator);
-    let mut has_short_imports = false;
+    let mut external_names = ArenaVec::new_in(&allocator);
     for statement in &program.body {
-        if let Statement::ImportDeclaration(import) = statement
-            && !has_short_imports
-            && let Some(specifiers) = &import.specifiers
-        {
-            has_short_imports = specifiers.iter().any(|specifier| {
-                matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(spec) if spec.imported.name().len() <= 2)
-            });
+        if let Statement::ImportDeclaration(import) = statement {
+            for specifier in import.specifiers.iter().flatten() {
+                if let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier {
+                    external_names.push((specifier.local.symbol_id(), specifier.imported.name()));
+                }
+            }
+        }
+        if let Statement::ExportNamedDeclaration(export) = statement {
+            for specifier in &export.specifiers {
+                if let ModuleExportName::IdentifierReference(local) = &specifier.local
+                    && let Some(symbol_id) = scoping.get_reference(local.reference_id()).symbol_id()
+                {
+                    external_names.push((symbol_id, specifier.exported.name()));
+                }
+            }
         }
         let Statement::ExportDeclaration(v) = statement else { continue };
         let decl = &v.declaration;
@@ -1222,7 +1246,7 @@ fn collect_module_constraints<'a>(
             exported_symbols.set_bit(id.symbol_id().index());
         }
     }
-    (exported_names, Some(exported_symbols), has_short_imports)
+    (exported_names, Some(exported_symbols), external_names)
 }
 
 fn collect_keep_name_symbols<'alloc>(

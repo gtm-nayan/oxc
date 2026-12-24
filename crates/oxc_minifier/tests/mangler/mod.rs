@@ -468,7 +468,7 @@ fn prefer_short_import_names_without_reusing_them() {
     );
     test(
         "import { t as first } from 'mod'; function second(param) { return param } use(first, second)",
-        "import { t } from 'mod'; function e(t) { return t } use(t, e)",
+        "import { t } from 'mod'; function e(e) { return e } use(t, e)",
         &options,
     );
     test(
@@ -491,7 +491,7 @@ fn prefer_short_import_names_without_reusing_them() {
     );
     test(
         "import { te as cold } from 'mod'; let warm, cool, hot; use(warm, warm, cool, hot, hot, hot)",
-        "import { te } from 'mod'; let e, ee, t; use(e, e, ee, t, t, t)",
+        "import { te } from 'mod'; let t, ee, e; use(t, t, ee, e, e, e)",
         &MangleOptions {
             reserved: (2..54).map(|index| oxc_mangler::base54(index).as_str().into()).collect(),
             ..MangleOptions::default()
@@ -505,22 +505,79 @@ fn prefer_short_import_names_without_reusing_them() {
 }
 
 #[test]
-fn preserve_hot_shared_slots_when_matching_imports() {
+fn match_external_names_without_renaming_functions() {
     let options = MangleOptions::default();
-    for (count, import, first, second) in [(21, "t", "t", "e"), (22, "t as e", "e", "t")] {
-        let uses = vec!["param"; count].join(",");
-        let source = format!(
-            "import {{ t as first }} from 'mod'; function second(param) {{ use({uses}) }} use(first, second)"
-        );
-        let uses = vec![first; count].join(",");
-        test(
-            &source,
-            &format!(
-                "import {{ {import} }} from 'mod'; function {second}({first}) {{ use({uses}) }} use({first}, {second})"
-            ),
-            &options,
-        );
-    }
+
+    // The parameter keeps `e`, however often it is used.
+    let source = format!(
+        "import {{ t as first }} from 'mod'; function second(param) {{ use({}) }} use(first, second)",
+        ["param"; 100].join(",")
+    );
+    let expected = format!(
+        "import {{ t }} from 'mod'; function e(e) {{ use({}) }} use(t, e)",
+        ["e"; 100].join(",")
+    );
+    test(&source, &expected, &options);
+
+    // The function uses the import, so its parameter would shadow `e`.
+    test(
+        "import { e as first } from 'mod'; use((param) => first(param))",
+        "import { e as t } from 'mod'; use((e) => t(e))",
+        &options,
+    );
+}
+
+#[test]
+fn match_external_names_without_reordering_other_bindings() {
+    // `second` would be `te`. The others move up, so that their names stay in order.
+    let hot = (0..54).map(|index| format!("hot{index}")).collect::<Vec<_>>().join(",");
+    let source = format!(
+        "let first, second, third, {hot}; import {{ te as external }} from 'mod'; use({hot}, {hot}); use(first, second, third, external);"
+    );
+    let mangled = mangle(&source, &MangleOptions::default());
+    assert!(mangled.starts_with("let ee, ne, re, e,"), "{mangled}");
+    assert!(mangled.contains("import { te } from"), "{mangled}");
+}
+
+#[test]
+fn match_short_export_names() {
+    let options = MangleOptions::default();
+    test(
+        "const first = f(), second = f(); use(first, second); export { first as t, second as e };",
+        "const t = f(), e = f(); use(t, e); export { t, e };",
+        &options,
+    );
+
+    // A name that no binding has yet.
+    test("const first = f(); export { first as Q };", "const Q = f(); export { Q };", &options);
+
+    // Only one of the names can match.
+    test(
+        "const first = f(); export { first as Q, first as t };",
+        "const Q = f(); export { Q, Q as t };",
+        &options,
+    );
+
+    // Not identifiers, or already taken by a global.
+    test(
+        "const first = f(); export { first as 'x-y', first as default, first as f };",
+        "const e = f(); export { e as 'x-y', e as default, e as f };",
+        &options,
+    );
+
+    // `eval` is a syntax error, and `NaN` would shadow the number.
+    test(
+        "import { eval as first, NaN as second } from 'mod'; export { first as eval, second as NaN };",
+        "import { eval as e, NaN as t } from 'mod'; export { e as eval, t as NaN };",
+        &options,
+    );
+
+    // The long name would cost more at the references than ` as e` does.
+    test(
+        "const first = f(); use(first, first, first); export { first as long };",
+        "const e = f(); use(e, e, e); export { e as long };",
+        &options,
+    );
 }
 
 #[test]
@@ -546,14 +603,14 @@ fn most_referenced_top_level_binding_shares_a_slot_first() {
         &options,
     );
 
-    // Names that are not shared with a function are in declaration order.
+    // The same goes for names that no function has.
     test(
         "const cold = 1, hot = 2; use(cold, hot, hot); export {};",
-        "const e = 1, t = 2; use(e, t, t); export {};",
+        "const t = 1, e = 2; use(t, e, e); export {};",
         &options,
     );
 
-    // So are all but the 54 most referenced, even if shared: `warm` is used more than `cold`.
+    // All but the 54 most referenced are in declaration order: `warm` is used more than `cold`.
     let list = |name, len| (0..len).map(|i| format!("{name}{i}")).collect::<Vec<_>>().join(",");
     let (hot, params) = (list("hot", 54), list("param", 56));
     let source = format!(

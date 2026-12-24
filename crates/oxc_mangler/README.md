@@ -41,6 +41,7 @@ The mangling algorithm considers:
 - **Reference frequency**: Assign shorter names to more frequently used name slots
 - **Scope-aware reuse**: Reuse names across scopes where doing so is safe
 - **Top level last**: Name top-level bindings after everything inside functions. Similar functions then get the same parameter names even when they use different imports.
+- **External names**: Print `import { A }` instead of `import { A as e }`, and the same for exports, when `A` is free and shorter overall.
 - **Consistent parameter names**: If a nested scope needs more than 54 names before all 54 single-letter slots have been allocated, give up to four early slots to bindings referenced only in that scope. Sibling functions can then reuse those names for parameters and locals even when they capture different outer bindings.
 
 ### Integration with Minifier
