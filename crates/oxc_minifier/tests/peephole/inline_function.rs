@@ -769,11 +769,55 @@ fn nested_call_captures() {
     test_same_smallest("function f() { return () => log(); } export const run = log => f();");
     test_same_smallest("function f() { return NaN; } export const run = NaN => f();");
     test_same_smallest(
-        "var x = get(); function helper() { if (x) return x; } export function run(x) { return helper(); }",
-    );
-    test_same_smallest(
         "function f() { if (bad) throw error; return NaN; } export const run = NaN => f();",
     );
+}
+
+#[test]
+fn nested_call_parameter_conflicts() {
+    test_smallest(
+        "var x = get(); function helper() { if (x) return x; } export function run(x) { return helper(); }",
+        "var x = get(); export function run(_0) { return function() { if (x) return x; }(); }",
+    );
+    // Several parameters, read in nested functions and shorthand properties.
+    test_options_once_with_iterations(
+        "var x = get(), y = get();
+        function helper(z) { if (z) return x; return y; }
+        export function run(x, y) { log({x}, () => y); var z = helper(x); return done(), z; }",
+        "var x = get(), y = get();
+        export function run(_0, _1) {
+            log({x: _0}, () => _1);
+            var z = function(z) { return z ? x : y; }(_0);
+            return done(), z;
+        }",
+        0,
+        &CompressOptions { max_iterations: Some(0), ..CompressOptions::smallest() },
+    );
+    // Unwrapping `store` first leaves a block with its own `y`, which is not the parameter.
+    test_smallest(
+        "var x = get(), y = get();
+        function show(z) { return log(y); }
+        export function run(x, y) { return store(6); }
+        function store(y) { x = y; return show(y); }
+        export const read = () => x;",
+        "var x = get(), y = get();
+        export function run(_0, _1) { return x = 6, log(y); }
+        export const read = () => x;",
+    );
+    // Nothing is renamed unless every conflict can be resolved.
+    for run in [
+        "function run(x) { let y = get(); return use(x, y), helper(); }",
+        "function run(x, y) { return [y] = get(), use(x, y), helper(); }",
+        "function run(x, {y}) { return use(x, y), helper(); }",
+        "function run(x, y = 1) { return use(x, y), helper(); }",
+        "function run(x, ...y) { return use(x, y), helper(); }",
+        "function run(x, y) { return use(x, y), () => helper(); }",
+        "function run(x, y) { if (x) { let y = get(); use(y, helper()); } return y; }",
+    ] {
+        test_same_smallest(&format!(
+            "var x = get(), y = get(); function helper() {{ if (x) return y; }} export {run}"
+        ));
+    }
 }
 
 #[test]
