@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use oxc_allocator::{ArenaBox, ArenaHashMap, ArenaVec, GetAllocator};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{VisitJs, VisitJsMut, walk_js, walk_js_mut};
@@ -96,6 +98,7 @@ impl<'a> PeepholeOptimizations {
                 stmt_idx,
                 before,
                 after,
+                locals: RenamableLocals::default(),
             };
             inliner.visit_statement(current);
             remaining = inliner.remaining;
@@ -436,27 +439,28 @@ struct PlacementCheck<'a, 's> {
     names: &'s ArenaIdentHashSet<'a>,
     scoping: &'s Scoping,
     function_scope: Option<ScopeId>,
-    conflict: Option<Ident<'a>>,
+    conflicts: ArenaVec<'a, Ident<'a>>,
     nested: bool,
     check_lexical_bindings: bool,
     rejected: bool,
 }
 
 impl<'a, 's> PlacementCheck<'a, 's> {
+    /// Returns the names bound at the destination that would shadow a name `func` captures.
     fn check(
         func: &Function<'a>,
         names: &'s ArenaIdentHashSet<'a>,
-        scoping: &'s Scoping,
+        ctx: &'s TraverseCtx<'a>,
         nested: bool,
-    ) -> Option<Self> {
+    ) -> Option<ArenaVec<'a, Ident<'a>>> {
         if nested && !can_repeat_creation(func) {
             return None;
         }
         let mut check = Self {
             names,
-            scoping,
+            scoping: ctx.scoping(),
             function_scope: Some(func.scope_id()),
-            conflict: None,
+            conflicts: ArenaVec::new_in(ctx),
             nested,
             check_lexical_bindings: false,
             rejected: false,
@@ -464,7 +468,7 @@ impl<'a, 's> PlacementCheck<'a, 's> {
         if !names.is_empty() {
             check.visit_function(func, ScopeFlags::Function);
         }
-        (!check.rejected).then_some(check)
+        (!check.rejected).then_some(check.conflicts)
     }
 }
 
@@ -510,8 +514,10 @@ impl<'a> VisitJs<'a> for PlacementCheck<'a, '_> {
             {
                 return;
             }
-            if self.nested && self.conflict.is_none_or(|name| name == ident.name) {
-                self.conflict = Some(ident.name);
+            if self.nested {
+                if !self.conflicts.contains(&ident.name) {
+                    self.conflicts.push(ident.name);
+                }
                 return;
             }
         }
@@ -542,40 +548,72 @@ struct DeclarationInliner<'a, 's> {
     /// Statements before and after `stmt_idx`, where candidate declarations live.
     before: &'s mut [Statement<'a>],
     after: &'s mut [Statement<'a>],
+    locals: RenamableLocals<'a>,
 }
 
-struct CallResultBinding<'a, 's> {
-    id: &'s mut BindingIdentifier<'a>,
+/// The locals of the destination function that can be renamed when they would shadow a name
+/// captured by the function placed there.
+#[derive(Default)]
+struct RenamableLocals<'a> {
+    /// The scope of the function itself. A block inside it can bind the same names again.
+    scope: Option<ScopeId>,
+    /// Position of the parameters in `PlacementBindings::stack`. Empty unless all are simple.
+    params: Range<usize>,
+    /// Position of the first binding of the body in `PlacementBindings::stack`.
     body_start: usize,
-    renames: &'s mut ArenaHashMap<'a, SymbolId, Ident<'a>>,
+    /// New names, applied after the body is visited. `None` outside a function body.
+    renames: Option<ArenaHashMap<'a, SymbolId, Ident<'a>>>,
 }
 
-impl<'a> CallResultBinding<'a, '_> {
-    fn resolve_conflict(
-        self,
-        name: Ident<'a>,
+impl<'a> RenamableLocals<'a> {
+    /// Rename the local behind each conflict: a parameter, or `result`, the variable that is
+    /// initialized with the call. Renames nothing if one of them has to keep its name.
+    fn resolve_conflicts(
+        &mut self,
+        conflicts: &[Ident<'a>],
+        mut result: Option<&mut BindingIdentifier<'a>>,
         destination: ScopeId,
         bindings: &mut PlacementBindings<'a>,
         ctx: &mut TraverseCtx<'a>,
     ) -> Option<()> {
-        let symbol_id = self.id.symbol_id();
+        if conflicts.is_empty() {
+            return Some(());
+        }
+        let renames = self.renames.as_mut()?;
         let scoping = ctx.scoping();
-        if self.id.name != name
-            || !bindings.stack[self.body_start..].contains(&name)
-            || ctx.options().keep_names.function
-            || ctx.options().keep_names.class
+        let keep_names = ctx.options().keep_names;
+        let can_rename = |name: &Ident<'a>| {
+            let is_param = bindings.stack[self.params.clone()].contains(name);
+            let is_result = result.as_ref().is_some_and(|id| id.name == *name)
+                && bindings.stack[self.body_start..].contains(name)
+                && !keep_names.function
+                && !keep_names.class;
+            (is_param || is_result)
+                && scoping.get_binding(destination, *name).is_some_and(|symbol_id| {
+                    scoping.symbol_redeclarations(symbol_id).is_empty()
+                        && !scoping
+                            .get_resolved_references(symbol_id)
+                            .any(|reference| reference.flags().is_write_only())
+                })
+        };
+        if self.scope != Some(destination)
             || !ctx.options().treeshake.manual_pure_functions.is_empty()
-            || scoping.get_binding(destination, name) != Some(symbol_id)
-            || !scoping.symbol_redeclarations(symbol_id).is_empty()
-            || scoping
-                .get_resolved_references(symbol_id)
-                .any(|reference| reference.flags().is_write_only())
+            || !conflicts.iter().all(can_rename)
         {
             return None;
         }
-        self.id.name = ctx.rename_local_binding(symbol_id);
-        self.renames.insert(symbol_id, self.id.name);
-        bindings.names.remove(&name);
+
+        for name in conflicts {
+            let symbol_id = ctx.scoping().get_binding(destination, *name).unwrap();
+            let new_name = ctx.rename_local_binding(symbol_id);
+            renames.insert(symbol_id, new_name);
+            bindings.names.remove(name);
+            if let Some(id) = &mut result
+                && id.symbol_id() == symbol_id
+            {
+                id.name = new_name;
+            }
+        }
         Some(())
     }
 }
@@ -585,7 +623,7 @@ impl<'a> DeclarationInliner<'a, '_> {
     fn try_take_function(
         &mut self,
         index: usize,
-        result: Option<CallResultBinding<'a, '_>>,
+        result: Option<&mut BindingIdentifier<'a>>,
     ) -> Option<ArenaBox<'a, Function<'a>>> {
         let candidate = &self.candidates[index];
         let candidate_stmt_idx = candidate.stmt_idx;
@@ -599,10 +637,7 @@ impl<'a> DeclarationInliner<'a, '_> {
             };
             let init = &mut decl.declarations[declarator_idx as usize].init;
             let Some(Expression::FunctionExpression(func)) = init else { return None };
-            if PlacementCheck::check(func, &self.bindings.names, self.ctx.scoping(), true)?
-                .conflict
-                .is_some()
-            {
+            if !PlacementCheck::check(func, &self.bindings.names, self.ctx, true)?.is_empty() {
                 return None;
             }
             self.ctx.reparent_scope(func.scope_id(), self.destination);
@@ -619,16 +654,19 @@ impl<'a> DeclarationInliner<'a, '_> {
         };
         if self.destination != self.ctx.current_scope_id() {
             let Statement::FunctionDeclaration(func) = slot else { unreachable!() };
-            if let Some(name) = PlacementCheck::check(
+            let conflicts = PlacementCheck::check(
                 func,
                 &self.bindings.names,
-                self.ctx.scoping(),
+                self.ctx,
                 self.function_depth != 0,
-            )?
-            .conflict
-            {
-                result?.resolve_conflict(name, self.destination, self.bindings, self.ctx)?;
-            }
+            )?;
+            self.locals.resolve_conflicts(
+                &conflicts,
+                result,
+                self.destination,
+                self.bindings,
+                self.ctx,
+            )?;
             self.ctx.reparent_scope(func.scope_id(), self.destination);
         }
         let empty = Statement::new_empty_statement(SPAN, self.ctx);
@@ -651,7 +689,7 @@ impl<'a> DeclarationInliner<'a, '_> {
         expr: &mut Expression<'a>,
         index: usize,
         pure: Option<&mut bool>,
-        result: Option<CallResultBinding<'a, '_>>,
+        result: Option<&mut BindingIdentifier<'a>>,
     ) -> bool {
         let candidate = &mut self.candidates[index];
         if let CandidateKind::PrimitiveInitializer(declarator_idx)
@@ -670,7 +708,7 @@ impl<'a> DeclarationInliner<'a, '_> {
                 names: &self.bindings.names,
                 scoping: self.ctx.scoping(),
                 function_scope: None,
-                conflict: None,
+                conflicts: ArenaVec::new_in(self.ctx),
                 nested: false,
                 check_lexical_bindings: false,
                 rejected: false,
@@ -737,7 +775,7 @@ impl<'a> DeclarationInliner<'a, '_> {
         &mut self,
         scope: Option<ScopeId>,
         id: Option<&BindingIdentifier<'a>>,
-        params: Option<&FormalParameters<'a>>,
+        params: Option<&mut FormalParameters<'a>>,
         visit_body: impl FnOnce(&mut Self),
     ) {
         let Some(scope) = scope else { return };
@@ -753,10 +791,35 @@ impl<'a> DeclarationInliner<'a, '_> {
         if let Some(id) = id {
             self.bindings.add(id);
         }
-        if let Some(params) = params {
+        let params_start = self.bindings.stack.len();
+        if let Some(params) = &params {
             params.bound_names(&mut |id| self.bindings.add(id));
         }
+        let params_end = self.bindings.stack.len();
+        let simple_params = params.filter(|params| params.is_simple_parameter_list());
+        let outer_locals = std::mem::replace(
+            &mut self.locals,
+            RenamableLocals {
+                scope: Some(scope),
+                params: if simple_params.is_some() { params_start..params_end } else { 0..0 },
+                body_start: params_end,
+                renames: None,
+            },
+        );
         visit_body(self);
+        let locals = std::mem::replace(&mut self.locals, outer_locals);
+        if let Some(params) = simple_params
+            && let Some(renames) = locals.renames
+            && !renames.is_empty()
+        {
+            for param in &mut params.items {
+                if let BindingPattern::BindingIdentifier(id) = &mut param.pattern
+                    && let Some(&name) = renames.get(&id.symbol_id())
+                {
+                    id.name = name;
+                }
+            }
+        }
         self.bindings.leave(start);
         self.function_depth -= 1;
         self.destination = previous;
@@ -910,21 +973,21 @@ impl<'a> VisitJsMut<'a> for DeclarationInliner<'a, '_> {
     fn visit_function(&mut self, it: &mut Function<'a>, _flags: ScopeFlags) {
         let id = if it.is_expression() { it.id.as_ref() } else { None };
         let Some(body) = &mut it.body else { return };
-        self.visit_nested_scope(it.scope_id.get(), id, Some(&it.params), |visitor| {
+        self.visit_nested_scope(it.scope_id.get(), id, Some(&mut it.params), |visitor| {
             visitor.visit_function_body(body);
         });
     }
 
     fn visit_arrow_function_expression(&mut self, it: &mut ArrowFunctionExpression<'a>) {
-        self.visit_nested_scope(it.scope_id.get(), None, Some(&it.params), |visitor| {
+        self.visit_nested_scope(it.scope_id.get(), None, Some(&mut it.params), |visitor| {
             visitor.visit_arrow_function_body(&mut it.body);
         });
     }
 
     fn visit_function_body(&mut self, it: &mut FunctionBody<'a>) {
-        let body_start = self.bindings.enter(&it.statements);
+        self.bindings.enter(&it.statements);
         HoistedVars(self.bindings).visit_statements(&it.statements);
-        let mut renames = ArenaHashMap::new_in(self.ctx.allocator());
+        self.locals.renames = Some(ArenaHashMap::new_in(self.ctx.allocator()));
         for stmt in &mut it.statements {
             if self.remaining == 0 {
                 break;
@@ -940,13 +1003,12 @@ impl<'a> VisitJsMut<'a> for DeclarationInliner<'a, '_> {
                     && let Some(index) = self.lookup_candidate(&call.callee)
                 {
                     let name = id.name;
-                    let result = CallResultBinding { id, body_start, renames: &mut renames };
                     let call = &mut **call;
                     self.try_place_expression(
                         &mut call.callee,
                         index,
                         Some(&mut call.pure),
-                        Some(result),
+                        Some(&mut *id),
                     );
                     self.visit_arguments(&mut call.arguments);
                     if id.name != name
@@ -961,7 +1023,9 @@ impl<'a> VisitJsMut<'a> for DeclarationInliner<'a, '_> {
                 }
             }
         }
-        PeepholeOptimizations::rename_local_references(&renames, it, self.ctx);
+        if let Some(renames) = &self.locals.renames {
+            PeepholeOptimizations::rename_local_references(renames, it, self.ctx);
+        }
     }
 
     fn visit_class(&mut self, it: &mut Class<'a>) {
