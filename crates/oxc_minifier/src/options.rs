@@ -29,6 +29,14 @@ pub struct CompressOptions {
     /// Default `true`
     pub join_vars: bool,
 
+    /// Convert top-level `const` to `let`, like in other scopes.
+    ///
+    /// Only enable this if nothing relies on the `const`: other scripts that assign to it no
+    /// longer throw, and bundlers may no longer inline it if it is exported.
+    ///
+    /// Default `false`
+    pub top_level_const_to_let: bool,
+
     /// Join consecutive simple statements using the comma operator.
     ///
     /// `a; b` -> `a, b`
@@ -71,6 +79,7 @@ impl CompressOptions {
             drop_debugger: true,
             drop_console: false,
             join_vars: true,
+            top_level_const_to_let: false,
             sequences: true,
             unused: CompressOptionsUnused::Remove,
             treeshake: TreeShakeOptions::default(),
@@ -86,6 +95,7 @@ impl CompressOptions {
             drop_debugger: false,
             drop_console: false,
             join_vars: true,
+            top_level_const_to_let: false,
             sequences: true,
             unused: CompressOptionsUnused::Keep,
             treeshake: TreeShakeOptions::default(),
@@ -101,6 +111,7 @@ impl CompressOptions {
             drop_debugger: false,
             drop_console: false,
             join_vars: false,
+            top_level_const_to_let: false,
             sequences: false,
             unused: CompressOptionsUnused::Remove,
             treeshake: TreeShakeOptions::default(),

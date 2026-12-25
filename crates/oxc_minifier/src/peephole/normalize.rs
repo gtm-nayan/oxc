@@ -342,7 +342,8 @@ impl<'a> Normalize {
         // checking whether the current scope is the root scope instead of
         // checking whether any variables are exposed to outside (e.g. `export` in ESM)
         if decl.kind.is_const()
-            && ctx.current_scope_id() != ctx.scoping().root_scope_id()
+            && (ctx.options().top_level_const_to_let
+                || ctx.current_scope_id() != ctx.scoping().root_scope_id())
             // direct eval may have a assignment inside
             && !ctx.current_scope_flags().contains_direct_eval()
         {
