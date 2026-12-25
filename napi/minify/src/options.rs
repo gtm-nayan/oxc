@@ -129,6 +129,14 @@ pub struct CompressOptions {
     /// @default true
     pub join_vars: Option<bool>,
 
+    /// Convert top-level `const` to `let`, like in other scopes.
+    ///
+    /// Only enable this if nothing relies on the `const`: other scripts that assign to it no
+    /// longer throw, and bundlers may no longer inline it if it is exported.
+    ///
+    /// @default false
+    pub top_level_const_to_let: Option<bool>,
+
     /// Join consecutive simple statements using the comma operator.
     ///
     /// `a; b` -> `a, b`
@@ -163,6 +171,9 @@ impl TryFrom<&CompressOptions> for oxc_minifier::CompressOptions {
             drop_console: o.drop_console.unwrap_or(default.drop_console),
             drop_debugger: o.drop_debugger.unwrap_or(default.drop_debugger),
             join_vars: o.join_vars.unwrap_or(true),
+            top_level_const_to_let: o
+                .top_level_const_to_let
+                .unwrap_or(default.top_level_const_to_let),
             sequences: o.sequences.unwrap_or(true),
             unused: match &o.unused {
                 Some(Either::A(true)) => oxc_minifier::CompressOptionsUnused::Remove,

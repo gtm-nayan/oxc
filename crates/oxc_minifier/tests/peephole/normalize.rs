@@ -30,6 +30,16 @@ fn test_const_to_let() {
 }
 
 #[test]
+fn test_top_level_const_to_let() {
+    let options = CompressOptions { top_level_const_to_let: true, ..default_options() };
+    test_options("const x = foo; let y = bar", "let x = foo, y = bar", &options);
+    test_options("export const x = foo", "export let x = foo", &options);
+    test_options("const x = foo; export { x }", "let x = foo; export { x }", &options);
+    test_same_options("const x = foo; x = 2", &options); // keep assign error
+    test_same_options("const x = foo; function f() { eval('x = 2') }", &options); // keep assign error
+}
+
+#[test]
 fn test_void_ident() {
     test("var x; void x", "var x");
     test("void x", "x"); // reference error

@@ -112,6 +112,15 @@ export interface CompressOptions {
    */
   joinVars?: boolean
   /**
+   * Convert top-level `const` to `let`, like in other scopes.
+   *
+   * Only enable this if nothing relies on the `const`: other scripts that assign to it no
+   * longer throw, and bundlers may no longer inline it if it is exported.
+   *
+   * @default false
+   */
+  topLevelConstToLet?: boolean
+  /**
    * Join consecutive simple statements using the comma operator.
    *
    * `a; b` -> `a, b`
